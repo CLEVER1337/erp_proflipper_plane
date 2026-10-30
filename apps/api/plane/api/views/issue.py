@@ -88,6 +88,7 @@ from plane.utils.erp_issue_filters import (
     apply_overdue as erp_apply_overdue,
     is_erp_external_source,
 )
+from plane.utils.issue_filters import filter_valid_uuids
 from plane.utils.order_queryset import ACTIVITY_ORDER_BY_ALLOWLIST, sanitize_order_by
 from plane.utils.uuid import is_valid_uuid
 from plane.bgtasks.storage_metadata_task import get_asset_object_metadata
@@ -1094,6 +1095,97 @@ class IssueBulkDeleteAPIEndpoint(BaseAPIView):
             succeeded.append(str(issue_id))
 
         return Response({"succeeded": succeeded, "failed": failed}, status=status.HTTP_200_OK)
+
+
+class IssueCommentBulkAPIEndpoint(BaseAPIView):
+    """ERP: read the comments of many work items in one call.
+
+    The per-item endpoint costs one request per work item, and ERP talks to Plane
+    with a single bot token under API_KEY_RATE_LIMIT. Exporting a few hundred tasks
+    would have blown through that limit, and a throttled page comes back as "no
+    comments" rather than as an error — the export would have silently lost them.
+
+    Read-only and flat on purpose: no cursor, no per-item grouping. The caller
+    already knows which work items it asked about and groups by ``issue`` itself.
+    """
+
+    model = IssueComment
+    serializer_class = IssueCommentSerializer
+    permission_classes = [ProjectEntityPermission]
+    use_read_replica = True
+
+    # Enough for an export of a few hundred work items; past it the response is
+    # truncated and says so, instead of quietly dropping the tail.
+    MAX_COMMENTS = 5000
+
+    # A longer id list stops fitting in a URL. The caller chunks to match.
+    MAX_ISSUE_IDS = 200
+
+    def get(self, request, slug, project_id):
+        """List comments for several work items"""
+        raw_ids = [
+            value
+            for value in (request.GET.get("issue_ids") or "").split(",")
+            if value.strip()
+        ]
+        if not raw_ids:
+            return Response(
+                {"error": "issue_ids is required"}, status=status.HTTP_400_BAD_REQUEST
+            )
+        if len(raw_ids) > self.MAX_ISSUE_IDS:
+            return Response(
+                {"error": f"issue_ids is limited to {self.MAX_ISSUE_IDS} per request"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Unknown ids are not an error: a work item may legitimately have no
+        # comments, and the caller cannot tell the two cases apart anyway.
+        #
+        # filter_valid_uuids, not is_valid_uuid: the latter insists on version 4 and
+        # would drop any id that is a well-formed uuid of another version. This is the
+        # same helper the work item filters use.
+        issue_ids = filter_valid_uuids([value.strip() for value in raw_ids])
+        if not issue_ids:
+            return Response({"results": [], "truncated": False}, status=status.HTTP_200_OK)
+
+        comments = (
+            IssueComment.objects.filter(
+                workspace__slug=slug,
+                project_id=project_id,
+                issue_id__in=issue_ids,
+            )
+            .filter(project__archived_at__isnull=True)
+            .order_by("issue_id", "created_at")
+            .values("id", "issue_id", "comment_html", "created_at", "actor_id", "created_by_id")[
+                : self.MAX_COMMENTS + 1
+            ]
+        )
+
+        comments = list(comments)
+        truncated = len(comments) > self.MAX_COMMENTS
+        if truncated:
+            comments = comments[: self.MAX_COMMENTS]
+
+        return Response(
+            {
+                "results": [
+                    {
+                        "id": str(comment["id"]),
+                        "issue": str(comment["issue_id"]),
+                        "comment_html": comment["comment_html"],
+                        "created_at": comment["created_at"],
+                        # Both, for the same reason the per-item endpoint carries both:
+                        # ERP writes comments through the bot and backfills created_by
+                        # with the real author, so actor alone would name the bot.
+                        "actor": str(comment["actor_id"]) if comment["actor_id"] else None,
+                        "created_by": str(comment["created_by_id"]) if comment["created_by_id"] else None,
+                    }
+                    for comment in comments
+                ],
+                "truncated": truncated,
+            },
+            status=status.HTTP_200_OK,
+        )
 
 
 class LabelListCreateAPIEndpoint(BaseAPIView):
