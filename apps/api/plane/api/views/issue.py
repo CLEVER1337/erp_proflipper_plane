@@ -79,10 +79,16 @@ from plane.db.models import (
     State,
     Workspace,
 )
-from plane.db.models.state import StateGroup
 from plane.settings.storage import S3Storage
 from plane.utils.path_validator import sanitize_filename
-from plane.utils.issue_filters import filter_valid_uuids, issue_filters
+from plane.utils.erp_issue_filters import (
+    build_erp_issue_filters,
+    pop_state_union,
+    apply_involves as erp_apply_involves,
+    apply_overdue as erp_apply_overdue,
+    is_erp_external_source,
+)
+from plane.utils.issue_filters import filter_valid_uuids
 from plane.utils.order_queryset import ACTIVITY_ORDER_BY_ALLOWLIST, sanitize_order_by
 from plane.utils.uuid import is_valid_uuid
 from plane.bgtasks.storage_metadata_task import get_asset_object_metadata
@@ -234,6 +240,7 @@ class WorkspaceIssueAPIEndpoint(BaseAPIView):
             .prefetch_related("assignees")
             .prefetch_related("issue_assignee")
             .prefetch_related("issue_controller")
+            .prefetch_related("issue_module")
             .prefetch_related("labels")
             .order_by(self.kwargs.get("order_by", "-created_at"))
         ).distinct()
@@ -308,78 +315,24 @@ class IssueListCreateAPIEndpoint(BaseAPIView):
             .prefetch_related("assignees")
             .prefetch_related("issue_assignee")
             .prefetch_related("issue_controller")
+            .prefetch_related("issue_module")
             .prefetch_related("labels")
             .order_by(self.kwargs.get("order_by", "-created_at"))
         ).distinct()
 
+    # ERP: the three helpers live in plane/utils/erp_issue_filters.py — the goal
+    # (module) list applies the very same work item filters to decide which goals
+    # to show, and one implementation keeps the two lists from drifting apart.
     def build_filters(self, request):
-        """Query-param filters for the work item list.
-
-        Reuses the shared filter parser (state, state_group, assignees,
-        created_by, priority, labels, target_date ranges, ...) and adds the ERP
-        ones on top: the external entity a task is linked to and the controller
-        fields this fork added to Issue.
-        """
-        filters = issue_filters(request.GET, "GET")
-
-        external_source = request.GET.get("external_source")
-        if external_source:
-            filters["external_source"] = external_source
-
-        external_id = request.GET.get("external_id")
-        if external_id:
-            filters["external_id"] = external_id
-
-        controllers = request.GET.get("controllers")
-        if controllers:
-            controller_ids = filter_valid_uuids([item for item in controllers.split(",") if item != "null"])
-            if controller_ids:
-                filters["controllers__id__in"] = controller_ids
-
-        requires_approval = request.GET.get("requires_approval")
-        if requires_approval:
-            filters["requires_approval"] = requires_approval.lower() in ("true", "1", "yes")
-
-        return filters
+        return build_erp_issue_filters(request)
 
     @staticmethod
     def apply_involves(request, queryset):
-        """Filter to work items a given set of users is involved with.
-
-        "Involved" means assignee, creator or controller. The ERP needs this as one
-        predicate ("my tasks", "my department's tasks") and the ordinary filters are
-        ANDed together, so it cannot be expressed with `assignees` + `created_by`.
-        """
-        involves = request.GET.get("involves")
-        if not involves:
-            return queryset
-
-        user_ids = filter_valid_uuids([item for item in involves.split(",") if item != "null"])
-        if not user_ids:
-            return queryset
-
-        return queryset.filter(
-            Q(assignees__id__in=user_ids) | Q(created_by_id__in=user_ids) | Q(controllers__id__in=user_ids)
-        ).distinct()
+        return erp_apply_involves(request, queryset)
 
     @staticmethod
     def apply_overdue(request, queryset):
-        """Filter on the derived "overdue" flag.
-
-        Overdue is not a state: a task keeps its real status when the deadline
-        passes, and overdue means "has a target date in the past and is neither
-        completed nor cancelled".
-        """
-        overdue = request.GET.get("overdue")
-        if not overdue:
-            return queryset
-
-        closed_groups = [StateGroup.COMPLETED.value, StateGroup.CANCELLED.value]
-        is_overdue = Q(target_date__lt=timezone.now().date()) & ~Q(state__group__in=closed_groups)
-
-        if overdue.lower() in ("true", "1", "yes"):
-            return queryset.filter(is_overdue)
-        return queryset.exclude(is_overdue)
+        return erp_apply_overdue(request, queryset)
 
     @work_item_docs(
         operation_id="list_work_items",
@@ -438,6 +391,10 @@ class IssueListCreateAPIEndpoint(BaseAPIView):
         order_by_param = request.GET.get("order_by", "-created_at")
 
         filters = self.build_filters(request)
+        # ERP: `include_overdue` pulls the state filter out of `filters` so it can be
+        # ORed with the derived overdue flag instead of ANDed. Must be applied to both
+        # querysets below, otherwise the page and its total count disagree.
+        state_union = pop_state_union(request, filters)
 
         issue_queryset = (
             self.get_queryset()
@@ -469,6 +426,10 @@ class IssueListCreateAPIEndpoint(BaseAPIView):
             Issue.issue_objects.filter(project_id=project_id, workspace__slug=slug).filter(**filters).distinct()
         )
 
+        if state_union is not None:
+            issue_queryset = issue_queryset.filter(state_union)
+            total_issue_queryset = total_issue_queryset.filter(state_union)
+
         issue_queryset = self.apply_overdue(request, self.apply_involves(request, issue_queryset))
         total_issue_queryset = self.apply_overdue(request, self.apply_involves(request, total_issue_queryset))
 
@@ -478,9 +439,15 @@ class IssueListCreateAPIEndpoint(BaseAPIView):
             issue_queryset = issue_queryset.annotate(
                 priority_order=Case(
                     *[When(priority=p, then=Value(i)) for i, p in enumerate(priority_order)],
+                    # ERP: как в state-ветке ниже — значение вне списка иначе аннотируется
+                    # в NULL и сортируется непредсказуемо.
+                    default=Value(len(priority_order)),
                     output_field=CharField(),
                 )
-            ).order_by("priority_order")
+                # ERP: тай-брейк обязателен. Различных приоритетов всего пять, а ERP-гейтвей
+                # ходит курсорной пагинацией — без вторичного ключа строки прыгают между
+                # страницами, и список задач получает дубли и пропуски.
+            ).order_by("priority_order", "-created_at")
 
         # State Ordering
         elif order_by_param in [
@@ -554,9 +521,16 @@ class IssueListCreateAPIEndpoint(BaseAPIView):
         )
 
         if serializer.is_valid():
+            # ERP (task_B3): for our own `erp:*` sources the external pair is deliberately
+            # NOT unique. Upstream reads it as "this work item IS that object in another
+            # system"; for the ERP it means "this work item BELONGS TO that entity", and a
+            # project (lead, investor, employee) has many tasks. With the guard in place only
+            # the first task could be linked to an entity; every next one got a 409 that the
+            # gateway surfaced as a 502. Foreign integrations keep the upstream check.
             if (
                 request.data.get("external_id")
                 and request.data.get("external_source")
+                and not is_erp_external_source(request.data.get("external_source"))
                 and Issue.objects.filter(
                     project_id=project_id,
                     workspace__slug=slug,
@@ -638,6 +612,7 @@ class IssueDetailAPIEndpoint(BaseAPIView):
             .prefetch_related("assignees")
             .prefetch_related("issue_assignee")
             .prefetch_related("issue_controller")
+            .prefetch_related("issue_module")
             .prefetch_related("labels")
             .order_by(self.kwargs.get("order_by", "-created_at"))
         ).distinct()
@@ -877,13 +852,18 @@ class IssueDetailAPIEndpoint(BaseAPIView):
             partial=True,
         )
         if serializer.is_valid():
+            # ERP (task_B3): same reason as in the create endpoint — our `erp:*` pair says the
+            # work item BELONGS TO an entity, and an entity has many tasks, so re-linking a
+            # task to a project that already has one must not be a conflict.
+            effective_external_source = request.data.get("external_source", issue.external_source)
             if (
                 request.data.get("external_id")
                 and (issue.external_id != str(request.data.get("external_id")))
+                and not is_erp_external_source(effective_external_source)
                 and Issue.objects.filter(
                     project_id=project_id,
                     workspace__slug=slug,
-                    external_source=request.data.get("external_source", issue.external_source),
+                    external_source=effective_external_source,
                     external_id=request.data.get("external_id"),
                 ).exists()
             ):
@@ -1115,6 +1095,97 @@ class IssueBulkDeleteAPIEndpoint(BaseAPIView):
             succeeded.append(str(issue_id))
 
         return Response({"succeeded": succeeded, "failed": failed}, status=status.HTTP_200_OK)
+
+
+class IssueCommentBulkAPIEndpoint(BaseAPIView):
+    """ERP: read the comments of many work items in one call.
+
+    The per-item endpoint costs one request per work item, and ERP talks to Plane
+    with a single bot token under API_KEY_RATE_LIMIT. Exporting a few hundred tasks
+    would have blown through that limit, and a throttled page comes back as "no
+    comments" rather than as an error — the export would have silently lost them.
+
+    Read-only and flat on purpose: no cursor, no per-item grouping. The caller
+    already knows which work items it asked about and groups by ``issue`` itself.
+    """
+
+    model = IssueComment
+    serializer_class = IssueCommentSerializer
+    permission_classes = [ProjectEntityPermission]
+    use_read_replica = True
+
+    # Enough for an export of a few hundred work items; past it the response is
+    # truncated and says so, instead of quietly dropping the tail.
+    MAX_COMMENTS = 5000
+
+    # A longer id list stops fitting in a URL. The caller chunks to match.
+    MAX_ISSUE_IDS = 200
+
+    def get(self, request, slug, project_id):
+        """List comments for several work items"""
+        raw_ids = [
+            value
+            for value in (request.GET.get("issue_ids") or "").split(",")
+            if value.strip()
+        ]
+        if not raw_ids:
+            return Response(
+                {"error": "issue_ids is required"}, status=status.HTTP_400_BAD_REQUEST
+            )
+        if len(raw_ids) > self.MAX_ISSUE_IDS:
+            return Response(
+                {"error": f"issue_ids is limited to {self.MAX_ISSUE_IDS} per request"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Unknown ids are not an error: a work item may legitimately have no
+        # comments, and the caller cannot tell the two cases apart anyway.
+        #
+        # filter_valid_uuids, not is_valid_uuid: the latter insists on version 4 and
+        # would drop any id that is a well-formed uuid of another version. This is the
+        # same helper the work item filters use.
+        issue_ids = filter_valid_uuids([value.strip() for value in raw_ids])
+        if not issue_ids:
+            return Response({"results": [], "truncated": False}, status=status.HTTP_200_OK)
+
+        comments = (
+            IssueComment.objects.filter(
+                workspace__slug=slug,
+                project_id=project_id,
+                issue_id__in=issue_ids,
+            )
+            .filter(project__archived_at__isnull=True)
+            .order_by("issue_id", "created_at")
+            .values("id", "issue_id", "comment_html", "created_at", "actor_id", "created_by_id")[
+                : self.MAX_COMMENTS + 1
+            ]
+        )
+
+        comments = list(comments)
+        truncated = len(comments) > self.MAX_COMMENTS
+        if truncated:
+            comments = comments[: self.MAX_COMMENTS]
+
+        return Response(
+            {
+                "results": [
+                    {
+                        "id": str(comment["id"]),
+                        "issue": str(comment["issue_id"]),
+                        "comment_html": comment["comment_html"],
+                        "created_at": comment["created_at"],
+                        # Both, for the same reason the per-item endpoint carries both:
+                        # ERP writes comments through the bot and backfills created_by
+                        # with the real author, so actor alone would name the bot.
+                        "actor": str(comment["actor_id"]) if comment["actor_id"] else None,
+                        "created_by": str(comment["created_by_id"]) if comment["created_by_id"] else None,
+                    }
+                    for comment in comments
+                ],
+                "truncated": truncated,
+            },
+            status=status.HTTP_200_OK,
+        )
 
 
 class LabelListCreateAPIEndpoint(BaseAPIView):

@@ -20,6 +20,7 @@ from plane.api.views import (
     IssueRelationListCreateAPIEndpoint,
     IssueBulkStateAPIEndpoint,
     IssueBulkDeleteAPIEndpoint,
+    IssueCommentBulkAPIEndpoint,
 )
 
 # Deprecated url patterns
@@ -163,6 +164,12 @@ new_url_patterns = [
         "workspaces/<str:slug>/projects/<uuid:project_id>/work-items/bulk-delete/",
         IssueBulkDeleteAPIEndpoint.as_view(http_method_names=["post"]),
         name="work-item-bulk-delete",
+    ),
+    # Does not shadow work-items/<uuid:issue_id>/comments/ — "comments" is not a uuid.
+    path(
+        "workspaces/<str:slug>/projects/<uuid:project_id>/work-items/comments/bulk/",
+        IssueCommentBulkAPIEndpoint.as_view(http_method_names=["get"]),
+        name="work-item-comment-bulk",
     ),
 ]
 

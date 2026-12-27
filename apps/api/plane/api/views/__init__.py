@@ -32,6 +32,7 @@ from .issue import (
     IssueRelationListCreateAPIEndpoint,
     IssueBulkStateAPIEndpoint,
     IssueBulkDeleteAPIEndpoint,
+    IssueCommentBulkAPIEndpoint,
 )
 
 from .cycle import (
